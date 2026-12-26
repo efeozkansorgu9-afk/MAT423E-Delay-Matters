@@ -1,0 +1,494 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\kabs}{k_{\mathrm{abs}}}
+
+\title{Choice of Numerical Method for a Delay Differential Equation\\and Its Effect on Parameter Estimation:\\[4pt]
+\large The Pancreatic Delay in a Glucose--Insulin Model}
+\author{Efe Özkan Sorgu (090230311)\\[2pt]
+\small MAT423E Numerical Solutions of ODEs, Fall 2026--27\\
+\small Istanbul Technical University, Department of Mathematical Engineering\\
+\small Instructor: Prof.\ Dr.\ Semra Ahmetolan}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The pancreas responds to rising blood glucose with a delay $\tau$ of roughly twenty minutes. In a delay differential equation (DDE) model this delay is a parameter that can, in principle, be estimated from glucose measurements. Every estimate, however, depends on a numerical solution of the model, repeated hundreds of times inside an optimizer. This project asks whether the choice of solver changes the estimate. Euler, Heun, classical Runge--Kutta (RK4), Adams--Bashforth (AB4), the Adams predictor--corrector (ABM4) and Runge--Kutta--Fehlberg (RKF45) were implemented for a two-compartment version of the single-delay model of Panunzi et al.\ (2007), using the method of steps, with linear or cubic Hermite interpolation for the delayed value and optional tracking of the breakpoints that meals create. On the forward problem RK4 reaches fourth order only when Hermite interpolation and breakpoint tracking are combined; with linear interpolation it is second order and, at equal cost, only about 20\% more accurate than Heun. At the 5-minute step of continuous glucose monitors AB4 is unstable, as predicted by its interval of absolute stability. On a synthetic patient with known parameters, Euler shifts the estimated delay by up to three minutes, in a direction that changes with the step size, distorts the insulin-action decay rate $K_{xi}$ by 15--43\%, and creates a second minimum in the least-squares cost, separated from the first by a kink at $\tau = 4h$. At the same step, the error in $\tau$ is 0.0015 min for RK4 with Hermite interpolation, 0.0007 min with breakpoint tracking added, and 0.048 min for the Adams predictor--corrector. All code for these experiments is written in MATLAB. A closing section summarizes a separate, ongoing study of real sensor data.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Introduction}
+
+Many biological systems respond to a stimulus only after a delay. A model of such a system is a delay differential equation,
+\begin{equation}
+x'(t) = f\big(t, x(t), x(t-\tau)\big), \qquad t > 0, \qquad x(t) = \varphi(t), \quad -\tau \le t \le 0,
+\end{equation}
+in which the initial condition is not a single value but a function on an interval of length $\tau$.
+
+The glucose--insulin system is a classical example. After a meal, blood glucose rises; the pancreas secretes insulin, but with a delay; insulin then lowers glucose. Panunzi, Palumbo and De Gaetano \cite{panunzi2007} described this loop with a single-delay model (SDM) and estimated its parameters, including the delay $\tau$, from glucose tolerance tests. Today continuous glucose monitors (CGM) record glucose every 5 or 15 minutes in daily life, which raises the question whether $\tau$ could be estimated from such data.
+
+Any such estimate is obtained by fitting the model to data: the model is solved for a trial parameter vector, compared with the measurements, and the parameters are updated, hundreds of times. The solver therefore sits inside the estimation. If it is inaccurate, the optimizer compensates for the numerical error by moving the parameters. Simple solvers are common in this setting; a recent study of meal-glucose models, for example, solves its model with the forward Euler method at the 5-minute sampling step \cite{ozaslan2023}. For ordinary differential equations it has been shown that numerical error can bias parameter estimates and even create spurious solutions \cite{creswell2024,obrien2025}. For delay equations there is an additional difficulty: the solution loses smoothness at points that depend on $\tau$ itself \cite{bellen2003,ashyraliyev2009}.
+
+\paragraph{Question.} For the same model and the same data, how much do the solver (Euler, Heun, RK4, AB4, ABM4, RKF45) and the treatment of the delayed value (linear or Hermite interpolation, breakpoint tracking) change (i) the accuracy and cost of the solution and (ii) the estimated delay?
+
+\paragraph{Scope.} The project uses a synthetic patient whose parameters are known, so that every error can be measured against a highly accurate numerical reference. Real CGM data are outside the scope of the experiments in Sections~\ref{sec:forward}--\ref{sec:inverse}; a first look at them, done afterwards, is summarized in Section~\ref{sec:real}.
+
+\paragraph{Connection to the course.} Table~\ref{tab:course} lists where each part of the project meets the course plan.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{l p{5.2cm} p{7.4cm}}
+\toprule
+Week & Course topic & In this project \\ \midrule
+1 & IVPs, existence and uniqueness, well-posedness & DDE with a history function; reduction to IVPs by the method of steps \\
+2 & Euler and Taylor methods & Euler solver; step-size dependence of Euler's delay estimate \\
+2--3 & Modified Euler (Heun), Runge--Kutta & Heun and RK4 with delayed values at stage times \\
+--- & Hermite interpolation (B\&F 3.4) & Delayed value $G(t-\tau)$ from nodes and slopes \\
+4 & Error control, Runge--Kutta--Fehlberg & RKF45 adapted to the delay (B\&F Alg.\ 5.3) \\
+5--6 & Adams--Bashforth, Adams--Moulton & AB4 and the Adams predictor--corrector (B\&F Alg.\ 5.4) \\
+7 & Systems of ODEs & Four-state system $(Q_1, Q_2, G, x)$ \\
+8--9 & Stability & Intervals of absolute stability, step-size limits \\
+\bottomrule
+\end{tabular}
+\caption{Course topics (MAT423E course plan) and their use in the project.}
+\label{tab:course}
+\end{table}
+
+%======================================================================
+\section{Model}
+
+\subsection{Equations}
+The SDM of \cite{panunzi2007} is extended with a two-compartment gut \cite{hovorka2004}. Because insulin is not measured, the model is written in terms of the insulin action $x = K_{xgI} I$:
+\begin{align}
+Q_1'(t) &= -\kabs\, Q_1(t), \qquad\qquad Q_1(t_j^+) = Q_1(t_j^-) + D_j, \label{eq:q1}\\
+Q_2'(t) &= \kabs\, Q_1(t) - \kabs\, Q_2(t), \\
+G'(t)   &= -x(t)\,G(t) + x_b G_b + \frac{f\,\kabs\, Q_2(t)}{V_G}, \label{eq:G}\\
+x'(t)   &= -K_{xi}\, x(t) + K_{xi}\, x_b\, \frac{\varphi\big(G(t-\tau)\big)}{\varphi(G_b)},
+\qquad \varphi(G) = \frac{(G/G^*)^{\gamma}}{1 + (G/G^*)^{\gamma}}. \label{eq:x}
+\end{align}
+$Q_1$ and $Q_2$ are the amounts of glucose in the stomach and gut [mmol/kg], $G$ is blood glucose [mM] and $x$ is insulin action [1/min]. A meal of $D_j$ mmol/kg at time $t_j$ makes $Q_1$ jump. The history is the fasting state: $G = G_b$, $x = x_b$, $Q_1 = Q_2 = 0$ for $t \le 0$; it is an equilibrium of the model.
+
+The delay enters only through $G(t-\tau)$ in \eqref{eq:x}: insulin action follows glucose as it was $\tau$ minutes earlier.
+
+\subsection{Parameters and the synthetic patient}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{llll}
+\toprule
+Symbol & Value & Meaning & Role \\ \midrule
+$\tau$ & 19.271 min & pancreatic delay & estimated (main target) \\
+$K_{xi}$ & 0.101 1/min & decay rate of insulin action & estimated \\
+$\gamma$ & 2.464 & steepness of insulin secretion & estimated \\
+$x_b$ & 0.015 1/min & basal insulin action & estimated \\
+$\kabs$ & 0.025 1/min & absorption rate & estimated \\
+$V_G$ & 0.152 L/kg & glucose distribution volume & estimated \\
+$G_b$ & 5 mM & basal glucose & fixed \\
+$G^*$ & 9 mM & half-saturation level & fixed \\
+$f$ & 0.9 & absorbed fraction & fixed \\
+\bottomrule
+\end{tabular}
+\caption{Parameters of the synthetic patient. $\tau, K_{xi}, \gamma, V_G$ are the means in Table~6 of \cite{panunzi2007}; $G^* = 9$ mM is the value fixed in that paper; $x_b$ and $\kabs$ were chosen to give realistic meal peaks.}
+\label{tab:params}
+\end{table}
+
+The synthetic patient weighs 80 kg and eats three meals a day, at $t = 60, 360, 720$ min of each day. One-day experiments use 60, 75 and 75 g of carbohydrate; three-day experiments use 60, 75, 75, 45, 90, 60, 70, 55 and 85 g. Glucose is sampled every 5 minutes, like a CGM. Figure~\ref{fig:day} shows one day: each meal produces a glucose peak of 185--206 mg/dL about 50 minutes after the meal, and insulin action follows the delayed glucose curve.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.85\linewidth]{fig_model_day.png}
+\caption{One day of the synthetic patient (RK4 + Hermite + breakpoints, $h = 0.5$ min). Middle: glucose and its delayed copy $G(t-\tau)$; dotted lines mark the meals.}
+\label{fig:day}
+\end{figure}
+
+\subsection{Well-posedness and smoothness}
+On $[0, \tau]$ the delayed argument $t - \tau$ lies in the history, so $G(t-\tau) = G_b$ is known and \eqref{eq:q1}--\eqref{eq:x} is an ordinary IVP whose right-hand side is smooth and locally Lipschitz in $(Q_1, Q_2, G, x)$. Its solution then supplies $G(t-\tau)$ on $[\tau, 2\tau]$, and so on. This \emph{method of steps} gives existence and uniqueness interval by interval, with a restart at each meal, where only $Q_1$ jumps.
+
+The meals break the smoothness of the solution. At $t_j$, $Q_1$ jumps, so $Q_2'$ jumps while $Q_2$ and $G$ stay continuous; the first discontinuous derivative of $G$ is $G''$. Through the delayed term, this discontinuity reappears at $t_j + \tau$, first in $x'''$ and through \eqref{eq:G} in $G^{(4)}$; at $t_j + 2\tau$, $t_j + 3\tau$, \dots\ it moves to still higher derivatives \cite{bellen2003}. These \emph{breakpoints} matter for methods of order four, whose error analysis assumes a smooth solution within each step.
+
+\subsection{A remark on identifiability}
+Only the product $x_b = K_{xgI} I_b$ appears in the model; the insulin sensitivity $K_{xgI}$ and the basal insulin $I_b$ cannot be separated from glucose data alone \cite{villaverde2017}. This is why the model is written in terms of $x$, and why six parameters, not seven, are estimated.
+
+%======================================================================
+\section{Numerical methods}
+
+\subsection{Method of steps and the delayed value}
+All solvers march on a mesh $t_0 = 0 < t_1 < \dots < t_N = T$ with steps $h_n \le \tau$. With this restriction every delayed argument $t_n + c\,h_n - \tau$ ($0 \le c \le 1$) lies at or before $t_n$, that is, in the part of the solution that has already been computed. The code enforces this: a mesh with a step larger than $\tau$ returns no solution, so that during fitting a trial value $\tau < h$ is rejected. (This check was added after a review; the $h = 5$ fits, the only ones where the lower bound $\tau \ge 3$ min allows $\tau < h$, were repeated with it and gave the same estimates to all digits reported.) The delayed value is obtained by interpolation on the computed nodes:
+\begin{itemize}
+\item \textbf{Linear interpolation} between $G_k$ and $G_{k+1}$; error $O(h^2)$.
+\item \textbf{Cubic Hermite interpolation} using the values $G_k, G_{k+1}$ and the slopes $G'_k, G'_{k+1}$ (B\&F, Section~3.4). With exact node data on an interval $[a, b]$ where $G$ is smooth, the remainder is $G^{(4)}(\xi)(s-a)^2(s-b)^2/4!$, i.e.\ $O(h^4)$; here the node values and slopes are themselves numerical, so this is the interpolation part of the error only. The slopes are already available, because every method evaluates $\mathbf{f}$ at the nodes. At a meal node the slope vectors before the jump (left) and after it (right) are stored separately, and each interval uses the slope on its own side. Since only $Q_1$ jumps, $G'$ itself is continuous at the meals, so for $G$ the two slopes coincide.
+\end{itemize}
+
+\subsection{One-step methods}\label{sec:onestep}
+With $\mathbf{y} = (Q_1, Q_2, G, x)$ and $\mathbf{f}(t, \mathbf{y}, G_d)$ the right-hand side with delayed value $G_d$:
+\begin{itemize}
+\item \textbf{Euler:} $\mathbf{w}_{n+1} = \mathbf{w}_n + h\,\mathbf{f}(t_n, \mathbf{w}_n, G(t_n - \tau))$.
+\item \textbf{Heun} (Modified Euler, B\&F Section~5.4): an Euler predictor and the average of the slopes at $t_n$ and $t_{n+1}$; the second slope needs $G(t_{n+1}-\tau)$.
+\item \textbf{RK4:} the classical four-stage method; stages two and three need $G(t_n + h/2 - \tau)$, stage four needs $G(t_{n+1} - \tau)$.
+\end{itemize}
+In every method the slope at the end of a step, $\mathbf{f}(t_{n+1}, \mathbf{w}_{n+1}, G(t_{n+1}-\tau))$, is stored (it is also the Hermite slope) and reused as the first stage of the next step. Euler, Heun and RK4 therefore cost 1, 2 and 4 evaluations of $\mathbf{f}$ per step.
+
+If the delayed value has error $O(h^p)$, each stage carries an error $O(h^p)$, which is multiplied by $h$ in the update; the local error is $O(h^{p+1})$ and the global error $O(h^p)$. Linear interpolation ($p = 2$) therefore caps every method at order two, while Hermite interpolation ($p = 4$) is compatible with RK4.
+
+\subsection{Breakpoint tracking}
+To keep the solution smooth inside every step, the breakpoints $t_j + k\tau$, $k = 1, 2, 3$, are added to the uniform mesh; the mesh becomes non-uniform near them. Meals themselves are always on the mesh.
+
+\subsection{Adams methods}
+The four-step Adams--Bashforth method (AB4) and the Adams fourth-order predictor--corrector (ABM4; B\&F Algorithm~5.4: AB4 predictor, three-step Adams--Moulton corrector, used in PECE mode) were also implemented:
+\begin{align*}
+\text{AB4:}\quad & \mathbf{w}_{n+1} = \mathbf{w}_n + \tfrac{h}{24}\big(55\mathbf{f}_n - 59\mathbf{f}_{n-1} + 37\mathbf{f}_{n-2} - 9\mathbf{f}_{n-3}\big),\\
+\text{AM3:}\quad & \mathbf{w}_{n+1} = \mathbf{w}_n + \tfrac{h}{24}\big(9\mathbf{f}(t_{n+1}, \mathbf{w}^{(p)}_{n+1}) + 19\mathbf{f}_n - 5\mathbf{f}_{n-1} + \mathbf{f}_{n-2}\big).
+\end{align*}
+AB4 costs one evaluation per step and ABM4 two. The constant-step Adams formulas used here require a uniform mesh, so breakpoints cannot be added. They also need starting values: as in B\&F, the first three steps are taken with RK4. The same \emph{restart} is needed after every meal: the jump in $Q_1$ makes the stored slopes before the meal useless for the formula after it, so three RK4 steps follow each meal.
+
+\subsection{Runge--Kutta--Fehlberg}
+RKF45 follows B\&F Algorithm~5.3: the fourth- and fifth-order approximations from the same six stages give the error estimate $R = \|\mathbf{w}^{(5)} - \mathbf{w}^{(4)}\|_\infty / h$; the step is accepted if $R \le \mathrm{TOL}$, the solution advances with the fourth-order value, and the next step is $q\,h$ with $q = 0.84\,(\mathrm{TOL}/R)^{1/4}$, $0.1 \le q \le 4$. Three changes adapt it to the DDE:
+\begin{enumerate}
+\item the delayed values at the six stage times come from cubic Hermite interpolation on the \emph{accepted} nodes;
+\item $h_{\max} \le \tau$;
+\item steps are shortened to land exactly on meal times, and optionally on the breakpoints $t_j + k\tau$.
+\end{enumerate}
+Glucose at the observation times is read from the same Hermite interpolant (dense output). Two details differ from B\&F: at $h = h_{\min} = 10^{-4}$ a step is accepted even if $R > \mathrm{TOL}$ (B\&F stops with a failure), and after a step that was shortened to land on a meal or breakpoint, the next trial step is the previous proposal rather than $q$ times the shortened step. No step was accepted with $R > \mathrm{TOL}$ in any run reported here.
+
+\subsection{Reference solution}
+Errors are measured against an independent reference: the method of steps with MATLAB's \code{ode45} (Dormand--Prince 5(4) \cite{dormand1980}) at relative tolerance $10^{-13}$. The time axis is split at the meals, at the breakpoints $t_j + k\tau$ ($k \le 8$) and into pieces shorter than $\tau$, so that the solution is smooth in each piece and its delayed values come from earlier pieces. The history is stored every 0.05 min as $G$ and $G'$ and read by cubic Hermite interpolation. Halving the history spacing to 0.025 min changes the reference by $8.5\times10^{-13}$ mM, and an earlier Python implementation of the same idea with the DOP853 integrator agrees with it to within $10^{-11}$ mM. All errors below are therefore errors relative to this numerical reference. MATLAB's own DDE solver \code{dde23} \cite{shampine2001} was not used as the reference because it is only third order, which is too low for the accuracy needed here.
+
+\subsection{Parameter estimation}\label{sec:fit}
+Parameters are estimated by bounded nonlinear least squares,
+\begin{equation}
+\hat{\boldsymbol\theta}_h = \arg\min_{\boldsymbol\theta} \sum_{i} \big(y_i - G_h(t_i; \boldsymbol\theta)\big)^2,
+\qquad \boldsymbol\theta = (\tau, K_{xi}, \gamma, x_b, \kabs, V_G),
+\end{equation}
+where $G_h$ is the solution computed with the method under study. The search is done in log-parameters with a Levenberg--Marquardt method (forward-difference Jacobian, steps projected on the bounds; no toolbox needed), from three starting points (the true values times 1, 1.2 and 0.85), keeping the best fit. The bounds for $\tau$ are 3 and 60 min. The data $y_i$ are the reference solution at the 5-minute samples of three days, without noise and without the first hour; $G_b$ is fixed at its true value. Because the data are exact, any difference $\hat\tau - \tau$ is caused by the solver. The \emph{profile} of the cost in $\tau$ is computed by fixing $\tau$ on a grid and refitting the other five parameters.
+
+\subsection{Implementation}
+All code is in MATLAB (also run in GNU Octave 8) and is listed in Appendix~\ref{app:code}. The fixed-step solvers and RKF45 reproduce the values of an earlier Python implementation exactly (difference 0 at the same settings).
+
+%======================================================================
+\section{Forward problem: accuracy, cost and stability}
+\label{sec:forward}
+
+
+\subsection{Order of convergence}
+The one-day case was solved with $h = 5, 2.5, \dots, 5/64$ min. The error is $E(h) = \max_i |G_h(t_i) - G_{\mathrm{ref}}(t_i)|$ over the 5-minute samples, and the observed order is the least-squares slope of $\log E$ against $\log h$, fitted over the points with $E < 1$ mM (this filter removes the unstable AB4 point and the Euler point at $h = 5$). The filter does not change the result for Euler: the slope over all seven points is 1.04 instead of 1.02. Table~\ref{tab:conv} and Figure~\ref{fig:conv} give the results.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lccc}
+\toprule
+Method & observed order & $E$ at $h = 5$ [mM] & $E$ at $h = 5/64$ [mM] \\ \midrule
+Euler + linear               & 1.02 & $1.3$                  & $1.7\times10^{-2}$ \\
+Heun + linear                & 2.01 & $9.3\times10^{-2}$     & $2.2\times10^{-5}$ \\
+Heun + Hermite               & 2.03 & $8.8\times10^{-2}$     & $1.9\times10^{-5}$ \\
+Heun + Hermite + breakpoints & 2.00 & $7.7\times10^{-2}$     & $1.9\times10^{-5}$ \\
+RK4 + linear                 & 2.01 & $1.8\times10^{-2}$     & $3.9\times10^{-6}$ \\
+RK4 + Hermite                & 3.16 & $6.6\times10^{-4}$     & $1.0\times10^{-9}$ \\
+RK4 + Hermite + breakpoints  & \textbf{4.03} & $6.1\times10^{-4}$ & $3.3\times10^{-11}$ \\
+AB4 + Hermite                & 3.97\,$^{a}$ & unstable       & $2.5\times10^{-9}$ \\
+ABM4 + linear                & 1.93 & $1.4\times10^{-2}$     & $5.2\times10^{-6}$ \\
+ABM4 + Hermite               & 3.48 & $4.7\times10^{-3}$     & $2.2\times10^{-9}$ \\
+\bottomrule
+\end{tabular}
+\caption{Observed order of convergence, one day. $^{a}$\,over $h \le 2.5$; at $h = 5$ AB4 is unstable (Section~\ref{sec:stab}). The fit for Euler excludes $h = 5$ ($E > 1$ mM).}
+\label{tab:conv}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_convergence.png}
+\caption{Left: error against step size; dotted lines use linear interpolation, dashed lines Hermite without breakpoints, solid lines Hermite with breakpoints. Right: error against the number of $f$ evaluations; black stars: RKF45 with breakpoints for $\mathrm{TOL} = 10^{-4}, \dots, 10^{-9}$.}
+\label{fig:conv}
+\end{figure}
+
+Three observations follow.
+\begin{enumerate}
+\item \textbf{Linear interpolation caps every method at order two.} In this experiment RK4 + linear and ABM4 + linear were second order, as predicted in Section~\ref{sec:onestep}. Heun is second order with either interpolation, because its own order is two.
+\item \textbf{Hermite interpolation alone is not enough for RK4.} With Hermite interpolation but without breakpoints, RK4 converges irregularly, with local slopes between 1.5 and 4.9 and an overall order of 3.16. ABM4 + Hermite, which cannot use breakpoints, showed an observed order of 3.48.
+\item \textbf{Fourth order needs all three ingredients:} RK4, Hermite interpolation and breakpoint tracking together give a clean order 4.03. Aligning only the first propagated breakpoints $t_j + \tau$ is already enough: with $k = 1$ only, the observed order is 4.04 (local orders 4.16 to 4.00), the same as with $k \le 3$. AB4 also reaches order four where it is stable.
+\end{enumerate}
+
+Figure~\ref{fig:bp} shows where the accuracy is lost. Without breakpoints the error of RK4 + Hermite is largest in the first hour after each meal, around $t_j + \tau$, $t_j + 2\tau$, $t_j + 3\tau$, where the solution is not smooth inside a step. At $h = 1.25$ the difference is a factor of about 2.5 (maximum error $5.2\times10^{-6}$ against $2.2\times10^{-6}$ mM); because the orders differ, it grows to a factor of 30 at $h = 5/64$.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_breakpoints.png}
+\caption{Error of RK4 + Hermite in time, $h = 1.25$ min, without (red) and with (blue) breakpoints in the mesh. Solid vertical lines: meals; dotted: $t_j + k\tau$, $k = 1, 2, 3$.}
+\label{fig:bp}
+\end{figure}
+
+\subsection{Cost}
+Order alone does not decide efficiency \cite{notes}; what matters is the error obtained for a given amount of work. Table~\ref{tab:cost} compares all methods at roughly the same cost, about 1\,150--1\,200 evaluations of $f$ for one day.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lrrr}
+\toprule
+Method & setting & $f$ evaluations & max error [mM] \\ \midrule
+Euler + linear               & $h = 1.25$ & 1\,156 & $2.9\times10^{-1}$ \\
+Heun + linear                & $h = 2.5$  & 1\,156 & $2.3\times10^{-2}$ \\
+RK4 + linear                 & $h = 5$    & 1\,156 & $1.8\times10^{-2}$ \\
+RK4 + Hermite                & $h = 5$    & 1\,156 & $6.6\times10^{-4}$ \\
+RK4 + Hermite + breakpoints  & $h = 5$    & 1\,192 & $6.1\times10^{-4}$ \\
+ABM4 + Hermite               & $h = 2.5$  & 1\,180 & $2.2\times10^{-4}$ \\
+RKF45 + breakpoints          & $\mathrm{TOL} = 10^{-5}$ & 1\,150 & $2.4\times10^{-4}$ \\
+AB4 + Hermite                & $h = 1.25$ & 1\,192 & $1.4\times10^{-4}$ \\
+\bottomrule
+\end{tabular}
+\caption{Error at equal cost (one day).}
+\label{tab:cost}
+\end{table}
+
+At this cost, RK4 with linear interpolation gives an error only about 20\% smaller than Heun: both are second order, and RK4 spends twice as many evaluations per step. Hermite interpolation needs no extra evaluations of $\mathbf{f}$, because the slopes are computed anyway, yet it reduces the error of RK4 by a factor of 27. The multistep methods are the cheapest per step, and AB4 is the most efficient method here, but only at a step small enough for it to be stable. RKF45 reaches a similar accuracy without choosing $h$; for $\mathrm{TOL} = 10^{-4}$ to $10^{-6}$ its error is about 25 times the tolerance (Figure~\ref{fig:conv}, right).
+
+\subsection{Absolute stability}
+\label{sec:stab}
+Linearizing the model at the fasting equilibrium and neglecting the delayed term gives a triangular Jacobian with eigenvalues
+\[
+\lambda \in \{-K_{xi}, -\kabs, -\kabs, -x_b\} = \{-0.101, -0.025, -0.025, -0.015\}\ \text{min}^{-1}.
+\]
+They are real and negative, and their ratio is 6.7, so in this linearization the problem is not stiff. For the test equation $y' = \lambda y$, each method has an interval of absolute stability $(z^*, 0)$ on the negative real axis; the step is stable if $h|\lambda|_{\max} < |z^*|$. The intervals were computed from the stability polynomials: $R(z)$ for the one-step methods, and the roots of the characteristic polynomials for AB4 and ABM4 in PECE mode (Table~\ref{tab:stab}, Figure~\ref{fig:stab}). The method of steps adds $h \le \tau = 19.27$ min.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lcc|cccc}
+\toprule
+ & & & \multicolumn{4}{c}{max error [mM] at step $h$ [min]} \\
+Method & interval $(z^*, 0)$ & $h$ limit [min] & 2.5 & 5 & 10 & 15 \\ \midrule
+Euler        & $(-2, 0)$     & 19.8 & 0.60 & 1.33 & 3.40 & 6.73 \\
+Heun         & $(-2, 0)$     & 19.8 & 0.021 & 0.088 & 0.39 & 0.91 \\
+RK4          & $(-2.785, 0)$ & 27.6 & $3.6\times10^{-5}$ & $6.6\times10^{-4}$ & 0.013 & 0.082 \\
+AB4          & $(-0.300, 0)$ & \textbf{2.97} & $3.0\times10^{-3}$ & unstable & unstable & unstable \\
+ABM4 (PECE)  & $(-1.285, 0)$ & 12.7 & $2.2\times10^{-4}$ & $4.7\times10^{-3}$ & 0.14 & unstable \\
+\bottomrule
+\end{tabular}
+\caption{Intervals of absolute stability, the resulting step-size limits $|z^*|/0.101$, and the maximum error of each method over the 5-minute sampling times (Heun, RK4, AB4, ABM4 with Hermite interpolation; Euler with linear). For $h = 10$ and 15 most sampling times are not mesh nodes; there the solution is read from its cubic Hermite interpolant. ``Unstable'': the solution blew up.}
+\label{tab:stab}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.6\linewidth]{fig_stability_regions.png}
+\caption{Boundaries of the regions of absolute stability. Crosses: $h\lambda$ for the four eigenvalues at $h = 5$ min. The leftmost cross ($h\lambda = -hK_{xi} = -0.505$) lies outside the AB4 region.}
+\label{fig:stab}
+\end{figure}
+
+In these experiments the linear estimates matched the behaviour of the full model. At the CGM step $h = 5$ min, $h\lambda = -0.505$ lies outside the AB4 interval, and AB4 blew up; at $h = 2.5$ it was stable and accurate. For ABM4 the linear estimate is 12.7 min; in the experiment it stayed bounded at $h = 10$ and blew up at $h = 15$. Euler, Heun and RK4 stayed bounded at every step tested, so for them the problem at $h = 5$ is \emph{accuracy}, not stability: Euler is stable but its error is already 1.3 mM, about 24 mg/dL. The step-size limits in Table~\ref{tab:stab} come from a linear test equation without the delayed feedback, linearized around the fasting state; they are estimates for the full DDE, not proven bounds.
+
+
+%======================================================================
+\section{Inverse problem: does the solver change $\hat\tau$?}
+\label{sec:inverse}
+
+
+\subsection{Set-up}
+The data are the reference solution of the three-day case, sampled every 5 minutes after the first hour (853 samples), without noise. The six parameters $(\tau, K_{xi}, \gamma, x_b, \kabs, V_G)$ were fitted with each method and step size as described in Section~\ref{sec:fit}. Because the data are exact and the starting points include the true values, a perfect solver would return $\hat\tau = \tau = 19.271$ min; the difference $\hat\tau - \tau$ is the bias caused by the solver.
+
+\subsection{Bias of the estimated delay}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{4}{c}{$\hat\tau - \tau$ [min] at step $h$ [min]} \\
+Method & 5 & 2.5 & 1.25 & 0.625 \\ \midrule
+Euler + linear & +1.847 & -3.078 & -2.249 & -1.241 \\
+\quad $\Delta K_{xi}$ [\%] & -42.6 & -38.5 & -25.0 & -14.5 \\[2pt]
+Heun + linear & +1.252 & +0.321 & +0.086 & +0.018 \\
+\quad $\Delta K_{xi}$ [\%] & +17.5 & +4.3 & +1.2 & +0.2 \\[2pt]
+Heun + Hermite + bp & +1.057 & +0.252 & +0.063 & +0.016 \\
+\quad $\Delta K_{xi}$ [\%] & +14.3 & +3.3 & +0.8 & +0.2 \\[2pt]
+RK4 + linear & +0.269 & +0.064 & +0.011 & +0.004 \\
+\quad $\Delta K_{xi}$ [\%] & +4.0 & +0.9 & +0.2 & +0.1 \\[2pt]
+RK4 + Hermite & +0.0015 & 0.000 & 0.000 & 0.000 \\
+\quad $\Delta K_{xi}$ [\%] & -0.1 & 0.0 & 0.0 & 0.0 \\[2pt]
+RK4 + Hermite + bp & +0.0007 & 0.000 & 0.000 & 0.000 \\
+\quad $\Delta K_{xi}$ [\%] & -0.1 & 0.0 & 0.0 & 0.0 \\[2pt]
+AB4 + Hermite & unstable & +0.022 & 0.000 & 0.000 \\
+\quad $\Delta K_{xi}$ [\%] &  & +0.3 & 0.0 & 0.0 \\[2pt]
+ABM4 + Hermite & -0.048 & -0.001 & 0.000 & 0.000 \\
+\quad $\Delta K_{xi}$ [\%] & -0.9 & 0.0 & 0.0 & 0.0 \\
+\bottomrule
+\end{tabular}
+\caption{Bias of the estimated delay (and of $K_{xi}$, in percent) for each method and step size, noise-free three-day data; true $\tau = 19.271$ min. ``bp'' = breakpoints in the mesh. 0.000 means $|\hat\tau - \tau| < 5\times10^{-4}$ min.}
+\label{tab:bias}
+\end{table}
+
+For RKF45 the bias was $+0.015$, $+0.006$ and $+0.001$ min at $\mathrm{TOL} = 10^{-4}, 10^{-5}, 10^{-6}$ and below $5\times10^{-4}$ min for smaller tolerances, at a cost of 2\,717 to 11\,852 $f$ evaluations per solve; with breakpoints the values were almost the same ($+0.024$, $+0.006$, $+0.001$).
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.88\linewidth]{fig_tau_bias.png}
+\caption{Absolute bias $|\hat\tau - \tau|$ against the cost of one solve. Values below $10^{-4}$ min are drawn at $10^{-4}$.}
+\label{fig:bias}
+\end{figure}
+
+Table~\ref{tab:bias} and Figure~\ref{fig:bias} show three groups.
+\begin{itemize}
+\item \textbf{Euler} misses $\tau$ by 1.2 to 3.1 minutes at every step tested, and $K_{xi}$ by 15 to 43\%. The sign of the error changes: $\hat\tau$ is too large at $h = 5$ and too small at $h \le 2.5$. Only for $h \le 1.25$ does the error decrease roughly in proportion to $h$.
+\item \textbf{Second-order methods} (Heun with either interpolation, RK4 with linear interpolation) are biased by about one minute (Heun) or a quarter of a minute (RK4 + linear) at $h = 5$, and the bias falls by a factor of about four for each halving of $h$, the same rate as their forward error. The effect on $K_{xi}$ is larger in relative terms: $+17.5\%$ for Heun at $h = 5$.
+\item \textbf{Fourth-order methods with Hermite interpolation} are nearly unbiased: at $h = 5$, RK4 + Hermite gives $+0.0015$ min, RK4 + Hermite + breakpoints $+0.0007$ min, and ABM4 $-0.048$ min ($-0.001$ at $h = 2.5$); AB4, where stable, gives $+0.022$ min at $h = 2.5$.
+\end{itemize}
+
+To keep the bias below 0.1 min (6 seconds), the cheapest settings were ABM4 + Hermite at $h = 5$ (1\,798 $f$ evaluations per solve) and AB4 + Hermite at $h = 2.5$ (1\,828), followed by RKF45 at $\mathrm{TOL} = 10^{-4}$ (2\,717) and RK4 + Hermite at $h = 5$ (3\,466). Second-order methods reached the same target at $h = 1.25$ (Heun) or $h = 2.5$ (RK4 + linear), with about 6\,900 evaluations; Euler did not reach it at any step tested. These costs are per forward solve at the true parameters.
+
+\subsection{A spurious minimum created by Euler}
+At $h = 5$ the Euler fit depended on the starting point. Starting from the true values, the fit converged to $\hat\tau = 21.12$ min with residual sum of squares $2 \times 0.9087$; starting from the true values multiplied by 1.2 or 0.85, it converged to $\hat\tau = 19.17$ min with $2 \times 0.9136$. An earlier fit of the same problem with a different optimizer (SciPy's trust-region least squares) had stopped at the second point. Both are local minima of the same cost; the first is slightly lower and, by the rule of keeping the best of the three fits, is reported in Table~\ref{tab:bias}. Note that the lower-cost minimum is the one \emph{farther} from the true delay: with an inaccurate solver, a better fit does not mean a better estimate.
+
+Figure~\ref{fig:profile} shows the profile of the cost: $\tau$ was fixed on a grid from 12 to 28 min in steps of 0.5 min, and the other five parameters were refitted at every point, from a single warm start (the solution at the nearest $\tau$ already done). For the accurate solvers (RK4 + Hermite + breakpoints, ABM4 + Hermite, both at $h = 5$) the profile has a single, sharp minimum at the grid points next to the true value (19.5 and 19.0 min): at $\tau = 16.5$ and 22.5 min the cost is 110 to 194 times its minimum, and at the ends of the grid (12 and 28 min) 470 to 1\,770 times. With Euler the picture changes in two ways. First, the minimum moves: to 21.0 min at $h = 5$, 16.0 min at $h = 2.5$ and 17.0 min at $h = 1.25$, in agreement with Table~\ref{tab:bias}. Second, at $h = 5$ the profile becomes almost flat: between $\tau = 17$ and 23 min the cost changes by only about 5\%, and it has two shallow dips, at $\tau \approx 19.0$ and $21.0$ min, separated by a small bump at 20.0 min. These are the two minima found by the fits. The numerical error of Euler has thus not only shifted the estimate; it has made $\tau$ almost undeterminable from the data. Heun at $h = 5$ keeps a single minimum but shifts it to 20.5 min.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.9\linewidth]{fig_profile.png}
+\caption{Profile of the least-squares cost in $\tau$ (mean squared residual, other five parameters refitted), noise-free three-day data. Dashed line: true $\tau$.}
+\label{fig:profile}
+\end{figure}
+
+\paragraph{Check with a fine profile.}\label{sec:fine}
+To rule out an effect of the optimizer, the Euler profile at $h = 5$ was recomputed between 18 and 22 min on a 0.05-min grid. At every grid point the other five parameters were refitted from up to four starts, and the lowest cost was kept (\code{run\_profile\_fine.m}): the true values times 1, 1.2 and 0.85, and a warm start from the previous point. The grid was computed in two sweeps, from 18 and from 22 min, so the first point of each sweep had no warm start and used three starts; the other 79 points used four. At every grid point the starts reached the same cost (largest difference $7\times10^{-12}$ mM$^2$). The profile (Figure~\ref{fig:profilefine}) has two minima, at $\tau = 19.15$ min (residual sum of squares 1.8272) and $\tau = 21.10$ min (1.8174), separated by a sharp ridge at $\tau = 20.00$ min that lies 0.7\% and 1.3\% above them.
+
+The ridge is a kink, not a smooth maximum, and it lies at $\tau = 4h$. When $\tau$ crosses a multiple of the step, the delayed arguments $t_n - \tau$ cross mesh nodes, so the nodes used to interpolate $G(t-\tau)$ change, and the cost has a jump in its derivative there. With the other parameters fixed at their true values, the slope of the cost drops from 39.3 to 32.5 mM$^2$/min across $\tau = 20$ min. The profiled cost, with the five parameters refitted, has a kink there as well: refitting at $\tau = 20 \pm \delta$ (\code{run\_kink\_check.m}), the one-sided difference quotients settle at $+0.032$ mM$^2$/min on the left and $-0.041$ mM$^2$/min on the right as $\delta$ is reduced from 0.05 to 0.0025 min ($+0.0311, +0.0317, +0.0319, +0.0320, +0.0320$ and $-0.0400, -0.0405, -0.0407, -0.0408, -0.0408$). Jumps of this kind in the derivatives of the objective function when a delay is estimated were described by Baker and Paul \cite{baker1997}. The two minima are therefore real features of the cost computed with Euler at $h = 5$, not an artefact of the optimizer. By the same mechanism, a fixed-step solver can give the cost a kink at every multiple of $h$; with the accurate solvers the profile in Figure~\ref{fig:profile} still had a single minimum.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.85\linewidth]{fig_profile_fine.png}
+\caption{Fine profile of the cost for Euler, $h = 5$ min (0.05-min grid, best of up to four starts per point). Dashed line: true $\tau$. The ridge at $\tau = 20 = 4h$ is a kink of the cost.}
+\label{fig:profilefine}
+\end{figure}
+
+
+\subsection{Comparison with the statistical error}
+\label{sec:noise}
+To judge whether a bias of this size matters, the same estimation was repeated on 20 data sets with Gaussian measurement noise of standard deviation $\sigma = 0.3$ mM (5.4 mg/dL), using an accurate solver (RK4 + Hermite + breakpoints, $h = 5$). The estimates had mean $19.65$ min and standard deviation \textbf{1.38 min} for $\tau$ (with 20 repetitions this standard deviation is itself uncertain by about $\pm 0.22$ min, $1.38/\sqrt{2 \cdot 19}$), and a standard deviation of 19.7\% for $K_{xi}$. Over the steps tested, the absolute bias of Euler in $\tau$ (1.24--3.08 min) was 0.90 to 2.23 times this standard deviation, and its bias in $K_{xi}$ (14.5--42.6\%) 0.74 to 2.16 times. Euler's bias is therefore of the same size as the whole statistical uncertainty of the estimate. At $h = 5$, the bias of RK4 + Hermite is about 950 times smaller than the standard deviation and that of ABM4 + Hermite about 29 times smaller. This comparison does not measure how bias and noise combine in a noisy Euler fit; that was not tested.
+
+
+%======================================================================
+\section{Discussion}
+
+
+\paragraph{What the solver does to the estimate.} The optimizer does not know which part of the misfit comes from the model and which from the numerics. With an inaccurate solver it moves the parameters until the \emph{numerical} solution matches the data, so the numerical error is converted into a parameter error. This conversion is not neutral: Euler moved $\tau$ by 1.2 to 3.1 minutes and $K_{xi}$ by 15 to 43\% at the steps tested, and the direction of the shift changed with the step size. Because the sign of the shift changes with $h$, no single correction factor would work for all step sizes. In addition, the error of Euler changed the shape of the cost function and created a second local minimum, the same phenomenon that \cite{creswell2024,obrien2025} reported for ODE models solved with too large a step. For the delay equation the second minimum has a specific cause: the cost can have a kink wherever $\tau$ is a multiple of $h$, and at $h = 5$ one such kink, at $\tau = 20$ min, separates the two minima (Section~\ref{sec:fine}).
+
+\paragraph{The bias follows the forward error.} For the second-order methods (Heun, RK4 with linear interpolation) $\hat\tau - \tau$ shrank by a factor of about four each time $h$ was halved, the same rate as the forward error. Hermite interpolation, which removes the $O(h^2)$ error of the delayed value without extra evaluations of $\mathbf{f}$, removed the bias almost entirely: at $h = 5$, RK4 + Hermite missed $\tau$ by 0.0015 min and RK4 + Hermite + breakpoints by 0.0007 min. Breakpoint tracking, which was essential for the order of convergence, made no visible difference to $\hat\tau$: at $h = 5$ it changes the forward error only slightly ($6.6\times10^{-4}$ against $6.1\times10^{-4}$ mM), and both are far below what affects the fit.
+
+\paragraph{Stability and cost.} The cheapest methods per step, AB4 and ABM4, are attractive for parameter estimation, where the model is solved hundreds of times. AB4, however, is unstable exactly at the natural CGM step of 5 minutes, as its linear stability interval predicts. ABM4 is stable there and, among the settings tested, gave the lowest cost per solve for a bias below 0.1 min (bias $-0.05$ min). RKF45 needs no choice of step and reached a similar bias for a slightly higher cost.
+
+\paragraph{Practical recommendation.} For this model and these settings, the most efficient choices were methods with Hermite interpolation of the delayed value: ABM4 + Hermite at $h = 5$ (restarted after meals), RKF45 with $\mathrm{TOL} \le 10^{-4}$, or RK4 + Hermite at $h = 5$. Second-order methods can reach the same accuracy in $\tau$ but need smaller steps and about two to four times the cost. Euler should not be used at the sampling step of a CGM. Breakpoint tracking is needed if the solution itself must be accurate to high order, but it hardly changed $\hat\tau$.
+
+\paragraph{Limitations.}
+\begin{itemize}
+\item One synthetic patient with one meal pattern was used; other parameter values may change the numbers, though not the mechanisms.
+\item The bias was measured on noise-free data. How the bias and the measurement noise combine in a noisy fit was not tested; the spread caused by noise alone was estimated separately (Section~\ref{sec:noise}).
+\item The stability analysis linearizes around the fasting state and neglects the delayed term; a full analysis would use the characteristic equation of the linearized DDE, which contains $e^{-\lambda\tau}$. The step-size limits are therefore estimates, checked only at the steps tested.
+\item The coarse profile used one warm start per value of $\tau$, on a 0.5-min grid; only the Euler case at $h = 5$ was rechecked on a 0.05-min grid with up to four starts per point.
+\item Gradient-based fitting can stop in a local minimum. Three starting points and the profile in $\tau$ were used to detect this; the Euler case shows that it is a real risk.
+\item Real CGM data contain errors that synthetic data do not (inaccurate meal records, sensor delay, calibration). They are not part of these experiments; Section~\ref{sec:real} summarizes a first study of real data.
+\end{itemize}
+
+
+%======================================================================
+\section{Conclusion}
+
+
+The pancreatic delay $\tau$ of a glucose--insulin model was used as a test case for solving a delay differential equation with the methods of this course.
+\begin{enumerate}
+\item The delayed value is the weak point of every method. In these experiments linear interpolation limited every method to order two. Cubic Hermite interpolation, built from slopes that are computed anyway, removed this limit without extra evaluations of $\mathbf{f}$, but did not restore order four by itself: AB4 reached 3.97, RK4 needed the breakpoints as well (3.16 without, 4.03 with), and ABM4, which cannot use them, reached 3.48.
+\item Meals create breakpoints at $t_j + k\tau$. In this experiment RK4 kept its fourth order only when the breakpoints were on the mesh; aligning the first one, $t_j + \tau$, was already enough. The constant-step Adams methods need a uniform mesh and a restart after every meal instead.
+\item Absolute stability matters at the CGM step: AB4 blew up at $h = 5$ min, as its linear stability interval $(-0.30, 0)$ predicts; ABM4 (linear estimate 12.7 min) stayed bounded at $h = 10$ and blew up at $h = 15$.
+\item In parameter estimation, Euler at the CGM step and below shifts $\hat\tau$ by 1.2 to 3.1 minutes in a direction that depends on $h$, distorts $K_{xi}$ by up to 43\%, and at $h = 5$ flattens the cost and creates a spurious minimum, separated from the first by a kink at $\tau = 4h = 20$ min, where the delayed argument crosses mesh nodes. At the same step, the error in $\tau$ was 0.0015 min for RK4 + Hermite, 0.0007 min with breakpoints added, and 0.048 min for ABM4 + Hermite.
+\end{enumerate}
+The choice of numerical method is therefore not a technical detail: with a poor choice, a physiological parameter is estimated wrongly before any real-data problem is even considered. Section~\ref{sec:real} describes a first step beyond these experiments, to real continuous glucose monitoring data, where an accurate solver turned out not to be enough.
+
+%======================================================================
+\section{Extension: the delay in real data (work in progress)}\label{sec:real}
+
+After the experiments of this report were finished, the same delay model was fitted to real CGM data. This section summarizes that separate study. It is exploratory, it has not been peer reviewed, and no result in Sections~\ref{sec:forward}--\ref{sec:inverse} depends on it. The analysis was written in Python and is not part of the MATLAB code in Appendix~\ref{app:code}.
+
+\paragraph{Data and fit.} CGMacros \cite{das2025} is an open dataset with the CGM readings and meal records of 45 people (15 healthy, 16 with prediabetes, 14 with type 2 diabetes) over about ten days. The model was fitted to three-day windows of the 5-minute sensor readings, and $\tau$ was searched between 3 and 150~min.
+
+\paragraph{Result in the real data.} The estimated delay was longest in the type 2 diabetes group (Table~\ref{tab:real}, Figure~\ref{fig:real}; trend test, $p = 0.001$). Read directly, this looks like a physiological finding: a pancreas that responds later.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lccc}
+\toprule
+Group medians of $\hat\tau$ [min] & Healthy & Prediabetes & Type 2 diabetes \\ \midrule
+Real data & 78 & 81 & 146 \\
+Synthetic data, true $\tau = 19$, no residuals & 19 & 19 & 19 \\
+Synthetic data, true $\tau = 19$, real residuals & 55 & 68 & 113 \\
+\bottomrule
+\end{tabular}
+\caption{Estimated delay by group, three-day windows. In the synthetic data the true delay is 19~min for everyone. The last row summarizes 100 synthetic repeats.}
+\label{tab:real}
+\end{table}
+
+\paragraph{The same-delay test.} To check this reading, synthetic data were generated in which every person had the same true delay, 19~min, and the residuals of the real fits were added to them. The whole analysis was then repeated 100 times. The type 2 diabetes group again had the longest estimated delay, and the trend test reported a group difference in 74 of the 100 repeats, although no difference existed. Without the residuals the method returned 19~min in all three groups. The shift therefore appears when the data contain what the model does not explain, and its size differs between the groups.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.86\textwidth]{fig_real_data.png}
+\caption{Estimated delay by group in the real data (left) and in synthetic data in which the true delay is 19~min for everyone (right).}
+\label{fig:real}
+\end{figure}
+
+\paragraph{What follows, and what does not.} A group difference in the estimated delay is not, by itself, evidence of a difference in the true delay. The opposite is not shown either: a common delay of 19~min did not reproduce the real data completely, so a longer delay in type 2 diabetes is not ruled out. Three limits apply. The type 2 diabetes median (146~min) lies close to the upper end of the search range. The synthetic data were built from the same 45 people, so they give a counterexample, not an error rate that holds elsewhere. No insulin or C-peptide was measured after the meals, so the true delays are unknown.
+
+\paragraph{Link to this project.} Sections~\ref{sec:forward}--\ref{sec:inverse} showed that a poor solver can shift $\hat\tau$ even when the data and the model are exact. Here the solver is not the cause: $\hat\tau$ shifts because the data contain variation that the model does not explain. A draft paper on this question is in preparation.
+
+\section*{Use of AI tools}
+An AI assistant (Claude, Anthropic) was used to help write and check the MATLAB code, to run the experiments and to draft this report. All methods, results and conclusions were reviewed by the author, and the numerical results of Sections~\ref{sec:forward}--\ref{sec:inverse} can be reproduced with the code in Appendix~\ref{app:code}. For the study in Section~\ref{sec:real}, Claude also wrote and ran the Python analysis code, and ChatGPT (OpenAI) was used to criticize earlier versions of the analysis.
+
+
+%======================================================================
+\begin{thebibliography}{99}\small
+\bibitem{burden} R.\,L.~Burden, J.\,D.~Faires, \emph{Numerical Analysis}, 9th ed., Brooks/Cole, 2011. (B\&F)
+\bibitem{panunzi2007} S.~Panunzi, P.~Palumbo, A.~De~Gaetano, A discrete single delay model for the intra-venous glucose tolerance test, \emph{Theoretical Biology and Medical Modelling} 4:35, 2007.
+\bibitem{hovorka2004} R.~Hovorka et al., Nonlinear model predictive control of glucose concentration in subjects with type 1 diabetes, \emph{Physiological Measurement} 25(4):905--920, 2004.
+\bibitem{bellen2003} A.~Bellen, M.~Zennaro, \emph{Numerical Methods for Delay Differential Equations}, Oxford University Press, 2003.
+\bibitem{ashyraliyev2009} M.~Ashyraliyev, On parameter estimation for delay models with discontinuous right-hand sides, CWI report MAS-E0908, Centrum Wiskunde \& Informatica, 2009.
+\bibitem{ozaslan2023} B.~Ozaslan, E.\,M.~Aiello, F.\,J.~Doyle~III, E.~Dassau, Model identification with incomplete input data in type 1 diabetes, \emph{IFAC-PapersOnLine} 56(2):6518--6524, 2023.
+\bibitem{obrien2025} T.~O'Brien, M.\,T.~Moores, D.~Warton, D.~Falster, Here be dragons: bimodal posteriors arise from numerical integration error in longitudinal models, arXiv:2502.11510, 2025.
+\bibitem{villaverde2017} A.\,F.~Villaverde, J.\,R.~Banga, Dynamical compensation and structural identifiability: analysis, implications, and reconciliation, arXiv:1703.08415, 2017.
+\bibitem{creswell2024} R.~Creswell, K.\,M.~Shepherd, B.~Lambert, G.\,R.~Mirams, C.\,L.~Lei, S.~Tavener, M.~Robinson, D.\,J.~Gavaghan, Understanding the impact of numerical solvers on inference for differential equation models, \emph{Journal of the Royal Society Interface} 21:20230369, 2024.
+\bibitem{baker1997} C.\,T.\,H.~Baker, C.\,A.\,H.~Paul, Pitfalls in parameter estimation for delay differential equations, \emph{SIAM Journal on Scientific Computing} 18(1):305--314, 1997.
+\bibitem{dormand1980} J.\,R.~Dormand, P.\,J.~Prince, A family of embedded Runge--Kutta formulae, \emph{Journal of Computational and Applied Mathematics} 6(1):19--26, 1980.
+\bibitem{shampine2001} L.\,F.~Shampine, S.~Thompson, Solving DDEs in MATLAB, \emph{Applied Numerical Mathematics} 37(4):441--458, 2001.
+\bibitem{das2025} A.~Das, D.~Kerr, N.~Glantz, W.~Bevier, R.~Santiago, R.~Gutierrez-Osuna, B.\,J.~Mortazavi, CGMacros: a pilot scientific dataset for personalized nutrition and diet monitoring, \emph{Scientific Data} 12:1557, 2025.
+\bibitem{notes} S.~Ahmetolan, MAT423E Numerical Solutions of ODEs, lecture notes and worksheets, ITU, Fall 2026.
+\end{thebibliography}
+
+\appendix
+\section{Code}\label{app:code}
+All files are plain MATLAB functions and scripts; no toolbox is required.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{p{5.6cm} p{9.6cm}}
+\toprule
+File & Purpose \\ \midrule
+\code{sdm\_setup.m} & parameters and meal plans (one day, three days) \\
+\code{sdm\_rhs.m} & right-hand side $\mathbf{f}(\mathbf{y}, G(t-\tau), \mathbf{P})$ \\
+\code{delayed\_G.m} & delayed value by linear or cubic Hermite interpolation \\
+\code{make\_mesh.m} & uniform mesh, optionally with breakpoints $t_j + k\tau$ \\
+\code{solve\_fixed.m} & Euler, Heun, RK4, AB4, ABM4 (method of steps, restarts after meals) \\
+\code{simulate\_fixed.m} & glucose at the sampling times and number of $f$ evaluations \\
+\code{rkf45\_dde.m}, \code{rkf\_G.m} & RKF45 adapted to the delay, Hermite dense output \\
+\code{reference\_solution.m} & independent reference: method of steps + \code{ode45} \\
+\code{lm\_fit.m}, \code{fit\_params.m} & Levenberg--Marquardt least squares in log-parameters \\
+\code{run\_model\_demo.m} & Figure~\ref{fig:day} \\
+\code{run\_convergence.m} & Tables~\ref{tab:conv}--\ref{tab:cost}, Figure~\ref{fig:conv} \\
+\code{run\_breakpoints.m} & Figure~\ref{fig:bp} \\
+\code{run\_stability.m} & Table~\ref{tab:stab}, Figure~\ref{fig:stab} \\
+\code{run\_tau\_bias.m}, \code{plot\_tau\_bias.m} & Table~\ref{tab:bias}, Figure~\ref{fig:bias} \\
+\code{run\_profile.m}, \code{plot\_profile.m} & Figure~\ref{fig:profile} \\
+\code{run\_profile\_fine.m}, \code{plot\_profile\_fine.m} & fine Euler profile, Figure~\ref{fig:profilefine} \\
+\code{run\_kink\_check.m} & one-sided slopes of the profiled cost at $\tau = 20$ min \\
+\code{run\_noise.m} & noise-only spread of $\hat\tau$ (Section~\ref{sec:noise}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The three long experiments (\code{run\_tau\_bias}, \code{run\_profile}, \code{run\_noise}) took a few hours in GNU Octave on two cores; they can be split into parts and run in parallel, as described in each file.
+
+
+\end{document}
