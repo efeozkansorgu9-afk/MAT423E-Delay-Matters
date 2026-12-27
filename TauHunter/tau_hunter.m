@@ -5,7 +5,7 @@ function fig = tau_hunter()
 %
 %     Module 1  Level 1  Hit the curve   - solve the DDE within a budget
 %               Level 2  Order detective - measure the observed order
-%     Module 2  Level 3  Don't blow up   - predict the largest stable step
+%     Module 2  Level 3  Don't blow up   - see which steps the solver survives
 %               Level 4  Tau hunt        - estimate tau from CGM data
 %
 %   Run:  >> tau_hunter
@@ -15,9 +15,10 @@ function fig = tau_hunter()
 S.p = sdm_params();
 [S.Gref, S.noise] = ref_data(S.p);
 S.stars = zeros(1, 4);          % best score per level (0..3)
-S.l3_ok = {};                   % stability intervals estimated correctly (Level 3)
-S.l2_ok = {};                   % set-ups whose order p was computed correctly (Level 2)
-S.l2_four = false;              % correct p for the set-up with order 4 at every halving
+S.l2_seen = {};                 % set-ups already run (Level 2)
+S.l2_four = false;              % the set-up with order 4 at every halving was found
+S.l3_blown = {};                % methods whose solution exploded (Level 3)
+S.l3_saved = false;             % such a method was then run at a stable step
 S.patient = [];                 % hidden patient of Level 4 (drawn on first visit)
 S.lvl = 1;
 
@@ -67,7 +68,7 @@ switch lvl
       '$\tau = 19.27$ min: the insulin action $x''(t)$ depends on $G(t-\tau)$,', ...
       'so the model is a delay differential equation.', ...
       'Solve one day (3 meals) with the method of steps.', ' ', ...
-      '\textbf{Goal:} $\max_i |G_h(t_i) - G(t_i)| \le 10^{-3}$ mM', ...
+      '\textbf{Goal:}\ $\max_i |G_h(t_i) - G(t_i)| \le 10^{-3}$ mM', ...
       'with at most 1200 $f$-evaluations', ...
       '(about one CGM day with RK4 at $h = 5$ min).'};
     S.h.mission = mission_box(P, mission);
@@ -81,28 +82,19 @@ switch lvl
   case 2
     mission = {'Observed order: halve $h$ and watch the error.', ...
       'If $E(h) \approx C\,h^{p}$, then $p = \log_2\!\left(E(h)/E(h/2)\right)$.', ' ', ...
-      '\textbf{Task A:} pick a set-up, run the four steps, then type $p$', ...
-      'for the last pair ($h = 1.25 \to 0.625$).', ' ', ...
-      '\textbf{Task B:} find the set-up in which RK4 is', ...
+      'Pick a set-up and run it: the game solves the day with', ...
+      'four steps and shows the order $p$ at each halving.', ' ', ...
+      '\textbf{Task:}\ find the set-up in which RK4 is', ...
       'of order 4 at \textit{every} halving.', ' ', ...
-      '\textbf{Stars:} (1) correct $p$ for one set-up; (2) for two', ...
-      'different set-ups; (3) also for the order-4 set-up of Task B.'};
+      '\textbf{Stars:}\ (1) run one set-up; (2) compare two', ...
+      'different set-ups; (3) find the set-up of the task.'};
     S.h.mission = mission_box(P, mission);
     S.h.method = labelled_popup(P, 0.52, 'Method', {'Euler', 'Heun (modified Euler)', 'RK4'});
     S.h.interp = labelled_popup(P, 0.45, 'Delayed value G(t − τ)', {'linear interpolation', 'cubic Hermite'});
     S.h.bp = uicontrol(P, 'Style', 'checkbox', 'Units', 'normalized', ...
       'Position', [0.05 0.39 0.9 0.045], 'BackgroundColor', [1 1 1], 'FontSize', 10, ...
       'String', 'Put breakpoints tⱼ + kτ on the grid');
-    uicontrol(P, 'Style', 'pushbutton', 'Units', 'normalized', 'Position', [0.05 0.33 0.9 0.05], ...
-      'FontSize', 11, 'String', 'Run h = 5, 2.5, 1.25, 0.625', 'Callback', @(s, e) cb_l2_run(fig));
-    uicontrol(P, 'Style', 'text', 'Units', 'normalized', 'Position', [0.05 0.265 0.55 0.045], ...
-      'BackgroundColor', [1 1 1], 'FontSize', 10, 'HorizontalAlignment', 'left', ...
-      'String', 'Your p (1.25 → 0.625):');
-    S.h.pin = uicontrol(P, 'Style', 'edit', 'Units', 'normalized', 'Position', [0.60 0.27 0.15 0.045], ...
-      'FontSize', 11, 'String', '', 'Enable', 'off');
-    S.h.check = uicontrol(P, 'Style', 'pushbutton', 'Units', 'normalized', 'Position', [0.77 0.27 0.18 0.045], ...
-      'FontSize', 10, 'String', 'Check', 'Enable', 'off', 'Callback', @(s, e) cb_l2_check(fig));
-    S.l2 = struct('E', [], 'cfg', '', 'p_ok', false, 'four_ok', false);
+    run_button(P, 'Run h = 5, 2.5, 1.25, 0.625', @(s, e) cb_l2_run(fig), 0.27);
   case 3
     mission = {'Linearise at the basal state (delay ignored).', ...
       'Jacobian eigenvalues [1/min]:', ...
@@ -110,28 +102,24 @@ switch lvl
       'Real stability intervals $(z^*, 0)$ of $y'' = \lambda y$:', ...
       'Euler, Heun $(-2,\,0)$; \ RK4 $(-2.785,\,0)$;', ...
       'AB4 $(-0.300,\,0)$; \ ABM4 (PECE) $(-1.285,\,0)$.', ' ', ...
-      '\textbf{Task:} estimate $h_{\max} \approx |z^*| \,/\, |\lambda|_{\max}$ for the', ...
-      'chosen method, then test it. This is an estimate', ...
-      'for the full DDE, not an exact bound.', ...
+      'Largest stable step: $h_{\max} \approx |z^*| \,/\, |\lambda|_{\max}$. This is', ...
+      'an estimate for the full DDE, not an exact bound.', ' ', ...
+      '\textbf{Task:}\ pick a method and a step, run it, and see', ...
+      'whether the solution survives.', ...
       'CGM gives data every 5 min: is $h = 5$ safe?', ' ', ...
-      '\textbf{Stars:} (1) one interval right; (2) two, including an', ...
-      'Adams method; (3) all four intervals right.'};
+      '\textbf{Stars:}\ (1) run one method; (2) find a run that', ...
+      'explodes; (3) make it survive with a smaller step.'};
     S.h.mission = mission_box(P, mission, 0.455);
     S.h.method = labelled_popup(P, 0.40, 'Method', {'Euler', 'Heun (modified Euler)', 'RK4', 'AB4 (Adams-Bashforth)', 'ABM4 (Adams PECE)'});
-    uicontrol(P, 'Style', 'text', 'Units', 'normalized', 'Position', [0.05 0.335 0.55 0.045], ...
-      'BackgroundColor', [1 1 1], 'FontSize', 10, 'HorizontalAlignment', 'left', ...
-      'String', 'Your estimated hₘₐₓ [min]:');
-    S.h.hpred = uicontrol(P, 'Style', 'edit', 'Units', 'normalized', 'Position', [0.62 0.34 0.33 0.045], ...
-      'FontSize', 11, 'String', '');
-    S.h.hstep = labelled_popup(P, 0.28, 'Test step h [min]', {'1.25', '2.5', '5', '10', '15'});
+    S.h.hstep = labelled_popup(P, 0.33, 'Step h [min]', {'1.25', '2.5', '5', '10', '15'});
     set(S.h.hstep, 'Value', 3);
-    run_button(P, 'Predict and run', @(s, e) cb_l3_run(fig), 0.21);
+    run_button(P, 'Run', @(s, e) cb_l3_run(fig), 0.24);
   case 4
     mission = {'A new patient: one day of CGM data (dots, every 5 min).', ...
       'The delay $\tau$ is hidden, somewhere between 12 and 28 min.', ...
       'Pick a solver, move the $\tau$ slider until the model fits,', ...
       'then lock in. Every slider move costs one solve of the DDE.', ' ', ...
-      '\textbf{Stars:} (1) your $\tau$ is at your solver''s minimum;', ...
+      '\textbf{Stars:}\ (1) your $\tau$ is at your solver''s minimum;', ...
       '(2) that minimum is within 0.5 min of an accurate', ...
       'solver''s; (3) and it costs $\le 1200$ $f$-evaluations per solve.'};
     S.h.mission = mission_box(P, mission, 0.665);
@@ -165,7 +153,7 @@ switch lvl
       lines{end+1} = sprintf('Level %d \\ %s: \\ %s', k, names{k}, star_tex(S.stars(k))); %#ok<AGROW>
     end
     lines{end+1} = ' ';
-    lines{end+1} = sprintf('\\textbf{Total:} %d / 12 stars', sum(S.stars));
+    lines{end+1} = sprintf('\\textbf{Total:}\\ %d / 12 stars', sum(S.stars));
     if all(S.stars >= 2)
       lines{end+1} = '\textbf{Game completed.}';
       lines{end+1} = 'Do the quiz to finish the station.';
@@ -183,13 +171,13 @@ switch lvl
     ylabel(ax, 'stars'); title(ax, 'Stars per level (dashed: 2 stars needed in each level)');
     ax = S.h.ax2; axis(ax, 'off'); set(ax, 'XLim', [0 1], 'YLim', [0 1]);
     latex_lines(ax, {'\textbf{What each level showed}', ' ', ...
-      '\textbf{Level 1:} the delayed value must be as accurate as', ...
+      '\textbf{Level 1:}\ the delayed value must be as accurate as', ...
       '\quad the method; RK4 needs cubic Hermite interpolation.', ...
-      '\textbf{Level 2:} meals create breakpoints $t_j + k\tau$;', ...
+      '\textbf{Level 2:}\ meals create breakpoints $t_j + k\tau$;', ...
       '\quad RK4 is of order 4 only with them on the grid.', ...
-      '\textbf{Level 3:} AB4 is the cheapest per step, but at $h = 5$ min', ...
+      '\textbf{Level 3:}\ AB4 is the cheapest per step, but at $h = 5$ min', ...
       '\quad it is outside its stability interval.', ...
-      '\textbf{Level 4:} with a poor solver the estimated $\tau$ moves', ...
+      '\textbf{Level 4:}\ with a poor solver the estimated $\tau$ moves', ...
       '\quad by minutes, even with perfect data.'}, 13, 0.0);
 end
 S.h.result = uicontrol(P, 'Style', 'edit', 'Max', 2, 'Min', 0, 'Enable', 'inactive', ...
@@ -252,7 +240,8 @@ end
 
 function cb_reset(fig)
 S = guidata(fig);
-S.stars = zeros(1, 4); S.l3_ok = {}; S.l2_ok = {}; S.l2_four = false; S.patient = [];
+S.stars = zeros(1, 4); S.l2_seen = {}; S.l2_four = false;
+S.l3_blown = {}; S.l3_saved = false; S.patient = [];
 S = add_stars(S, 1, 0); guidata(fig, S);
 build_level(fig, 1);
 end
@@ -333,30 +322,12 @@ for k = 1:4
   sol = sdm_solve(S.p, method, hs(k), interp, bp);
   E(k) = max(abs(sol_eval(sol, S.p.t_obs) - S.Gref));
 end
-S.l2.E = E; S.l2.cfg = sprintf('%s + %s, breakpoints %s', mname, interp, onoff(bp));
-S.l2.method = method; S.l2.interp = interp; S.l2.bp = bp; S.l2.p_ok = false;
-lines = {S.l2.cfg, '   h        max error [mM]'};
-for k = 1:4, lines{end+1} = sprintf('  %6.3f     %.3e', hs(k), E(k)); end %#ok<AGROW>
-lines{end+1} = 'Type p for the last pair and press Check.';
-set(S.h.result, 'String', lines);
-set(S.h.pin, 'Enable', 'on', 'String', ''); set(S.h.check, 'Enable', 'on');
-cla(S.h.ax1); cla(S.h.ax2);
-title(S.h.ax1, 'Compute the order first, then the log-log plot appears');
-guidata(fig, S); busy(fig, false);
-end
-
-function cb_l2_check(fig)
-S = guidata(fig);
-if isempty(S.l2.E), return; end
-hs = [5 2.5 1.25 0.625]; E = S.l2.E;
+cfg = sprintf('%s + %s, breakpoints %s', mname, interp, onoff(bp));
 pairs = log2(E(1:3) ./ E(2:4));
-p_user = str2double(get(S.h.pin, 'String'));
-ok = isfinite(p_user) && abs(p_user - pairs(3)) <= 0.15;
-four = strcmp(S.l2.method, 'rk4') && all(abs(pairs - 4) <= 0.2);
-key = sprintf('%s|%s|%d', S.l2.method, S.l2.interp, S.l2.bp);
-if ok && ~any(strcmp(S.l2_ok, key)), S.l2_ok{end+1} = key; end
-if ok && four, S.l2_four = true; end
-S.l2.p_ok = S.l2.p_ok || ok;
+four = strcmp(method, 'rk4') && all(abs(pairs - 4) <= 0.2);
+key = sprintf('%s|%s|%d', method, interp, bp);
+if ~any(strcmp(S.l2_seen, key)), S.l2_seen{end+1} = key; end
+if four, S.l2_four = true; end
 ax = S.h.ax1; cla(ax);
 loglog(ax, hs, E, 'o-', 'LineWidth', 1.8, 'MarkerSize', 8, 'Color', [0.85 0.33 0.10]); hold(ax, 'on');
 for q = [1 2 4]
@@ -364,31 +335,29 @@ for q = [1 2 4]
   text(hs(end), E(1)*(hs(end)/hs(1))^q, sprintf('  slope %d', q), 'Parent', ax, 'Color', [0.4 0.4 0.4]);
 end
 hold(ax, 'off'); grid(ax, 'on'); set(ax, 'XDir', 'reverse');
-xlabel(ax, 'step h [min]'); ylabel(ax, 'max error [mM]'); title(ax, S.l2.cfg);
+xlabel(ax, 'step h [min]'); ylabel(ax, 'max error [mM]'); title(ax, cfg);
 ax = S.h.ax2; cla(ax);
 bar(ax, 1:3, pairs, 0.5, 'FaceColor', [0.30 0.45 0.70]); hold(ax, 'on');
 plot(ax, [0.5 3.5], [4 4], 'k--'); hold(ax, 'off');
 set(ax, 'XTick', 1:3, 'XTickLabel', {'5 -> 2.5', '2.5 -> 1.25', '1.25 -> 0.625'});
 ylim(ax, [0 6]); grid(ax, 'on'); ylabel(ax, 'observed order p');
 title(ax, 'Order at each halving (dashed: 4, the order of RK4)');
-n_ok = numel(S.l2_ok);
-st = 0;
-if n_ok >= 1, st = 1; end
-if n_ok >= 2, st = 2; end
-if n_ok >= 2 && S.l2_four, st = 3; end
-if ok, a = 'correct'; else, a = sprintf('not quite: log2(%.3e / %.3e) = %.2f', E(3), E(4), pairs(3)); end
+st = 1;
+if numel(S.l2_seen) >= 2, st = 2; end
+if S.l2_four, st = 3; end
 if four
   tip = 'RK4 is 4th order again: Hermite gives O(h⁴) delayed values and the breakpoints sit on the grid.';
-elseif strcmp(S.l2.method, 'rk4') && strcmp(S.l2.interp, 'hermite')
+elseif strcmp(method, 'rk4') && strcmp(interp, 'hermite')
   tip = 'Hermite helps, but the order jumps around: the jump at a meal travels to tⱼ + τ.';
-elseif strcmp(S.l2.method, 'rk4')
+elseif strcmp(method, 'rk4')
   tip = 'Linear interpolation of G(t − τ) caps every method at order 2.';
 else
   tip = 'Try RK4 next. What limits it?';
 end
-msg = {S.l2.cfg, sprintf('pairs: %.2f  %.2f  %.2f', pairs), ['Your p: ', a], ...
-  sprintf('Set-ups with a correct p: %d.  Score: %s', n_ok, starstr(st)), tip};
-S = add_stars(S, 2, st); set(S.h.result, 'String', msg); guidata(fig, S);
+msg = {cfg, sprintf('Order p:  %.2f,  %.2f,  %.2f', pairs), ...
+  sprintf('Max error [mM]:  %.1e (h = 5)  to  %.1e (h = 0.625)', E(1), E(4)), ...
+  sprintf('Score: %s', starstr(st)), tip};
+S = add_stars(S, 2, st); set(S.h.result, 'String', msg); guidata(fig, S); busy(fig, false);
 end
 
 % ---------------------------------------------------------------- Level 3
@@ -397,10 +366,6 @@ S = guidata(fig);
 [method, mname] = read_method(S); h = read_h(S);
 ends = struct('euler', 2, 'heun', 2, 'rk4', 2.785, 'ab4', 0.300, 'abm4', 1.285);
 hmax = ends.(method) / S.p.Kxi;
-hp = str2double(get(S.h.hpred, 'String'));
-if ~isfinite(hp)
-  set(S.h.result, 'String', 'Type your estimate of hₘₐₓ first (a number in minutes).'); return
-end
 busy(fig, true);
 sol = sdm_solve(S.p, method, h, 'hermite', false);
 G = sol_eval(sol, S.p.t_obs); E = max(abs(G - S.Gref));
@@ -423,20 +388,22 @@ plot(ax, h, find(strcmp(names, mname)), 'kp', 'MarkerSize', 14, 'MarkerFaceColor
 hold(ax, 'off'); set(ax, 'YTick', 1:5, 'YTickLabel', names); xlim(ax, [0 30]); grid(ax, 'on');
 xlabel(ax, 'step h [min]');
 title(ax, 'Estimated h_{max} from the linear test (red: CGM step 5 min, dotted: h \leq \tau, star: your run)');
-good = abs(hp - hmax) <= 0.05*hmax;
-group = method; if strcmp(method, 'heun'), group = 'euler'; end   % same interval
-if good && ~any(strcmp(S.l3_ok, group)), S.l3_ok{end+1} = group; end
-n_ok = numel(S.l3_ok);  adams = any(strcmp(S.l3_ok, 'ab4')) || any(strcmp(S.l3_ok, 'abm4'));
-st = 0;
-if n_ok >= 1, st = 1; end
-if n_ok >= 2 && adams, st = 2; end
-if n_ok >= 4, st = 3; end
-if good, a = 'correct'; else, a = sprintf('not quite: %.3f / %.3f = %.2f min', ends.(method), S.p.Kxi, hmax); end
+if sol.blown
+  if ~any(strcmp(S.l3_blown, method)), S.l3_blown{end+1} = method; end
+elseif any(strcmp(S.l3_blown, method))
+  S.l3_saved = true;
+end
+st = 1;
+if ~isempty(S.l3_blown), st = 2; end
+if S.l3_saved, st = 3; end
 pred_stable = h < hmax;
 if pred_stable == ~sol.blown, agree = 'The linear theory predicted this run correctly.';
 else, agree = 'Theory and run disagree here: the test equation ignores the delay and the nonlinearity.'; end
-msg = {sprintf('%s: estimated hₘₐₓ = %.2f min (yours: %g, %s)', mname, hmax, hp, a), ...
-  agree, sprintf('Intervals estimated correctly: %d of 4.  Score: %s', n_ok, starstr(st))};
+if sol.blown, res = 'EXPLODED'; else, res = sprintf('survived, max error %.2e mM', E); end
+msg = {sprintf('%s, h = %g min: %s', mname, h, res), ...
+  sprintf('Estimated h_max = %.3f / %.3f = %.2f min', ends.(method), S.p.Kxi, hmax), ...
+  agree, sprintf('Score: %s', starstr(st))};
+if sol.blown, msg{end+1} = 'Now try the same method with a smaller step.'; end
 if strcmp(method, 'ab4') && h >= 5
   msg{end+1} = 'AB4 is the cheapest per step, but at the CGM step it is outside its stability interval.';
 end

@@ -21,8 +21,8 @@ Runs in MATLAB (R2016b or later) and GNU Octave (7 or later). No toolboxes are n
 | Level | Module | Task | Stars |
 |---|---|---|---|
 | 1 Hit the curve | 1 | Solve one day (3 meals). Choose the method, h, the delayed-value interpolation and breakpoints. | max error ≤ 1e-2 / ≤ 1e-3 mM / ≤ 1e-3 mM with ≤ 1200 f-evaluations |
-| 2 Order detective | 1 | Run h = 5, 2.5, 1.25, 0.625 and type the observed order p of the last pair. Then find the set-up in which RK4 is 4th order at every halving. | correct p for one set-up / for two different set-ups / also for the order-4 set-up |
-| 3 Don't blow up | 2 | Estimate h_max from the Jacobian eigenvalues and the stability interval (linear test, delay ignored), then run at a chosen h. | one interval right / two, including an Adams method / all four intervals (Euler and Heun share one) |
+| 2 Order detective | 1 | Pick a set-up and run h = 5, 2.5, 1.25, 0.625. The game shows the observed order p at every halving. Find the set-up in which RK4 is 4th order at every halving. | one set-up run / two different set-ups / the order-4 set-up found |
+| 3 Don't blow up | 2 | Pick a method and a step and run it. The game shows h_max from the Jacobian eigenvalues and the stability interval (linear test, delay ignored) and whether the solution survives. | one method run / a run that explodes / the same method made to survive with a smaller step |
 | 4 Tau hunt | 2 | A hidden patient (τ drawn between 12 and 28 min; "New patient" draws another). Move the τ slider to fit the CGM data, lock in, and see the cost profile J(τ) of your solver. An unstable set-up gets no estimate and no stars. | your τ at your solver's minimum / that minimum within 0.5 min of an accurate solver's / with ≤ 1200 f-evaluations per solve |
 
 "Next level" leads through the four levels to a summary screen with the stars of each level.
